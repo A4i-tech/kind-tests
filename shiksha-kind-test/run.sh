@@ -20,6 +20,8 @@
 #   up           create kind cluster (idempotent, auto-installs kind)
 #   secrets      clone be/api/fe secrets from local JSON files -> k8s Secrets
 #   mongo        deploy standalone mongo + restore dump into it
+#   azurite      deploy the Azure blob emulator
+#   nats         deploy a JetStream NATS server for the presentation queue
 #   rewire-mongo point be's MONGO_URL at the local mongo, restart be
 #   deploy       git checkout SHIKSHA_BRANCH in SHIKSHA_REPO_DIR, build+filter kustomize output, apply
 #   forward      port-forward shiksha-fe-svc:80 -> localhost:8000 (foreground)
@@ -32,6 +34,9 @@
 #
 # Env overrides: SHIKSHA_REPO_DIR, SHIKSHA_BRANCH, SHIKSHA_SECRETS_DIR,
 #                MONGO_DUMP_ZIP, MONGO_DB, TEST_PHONE, TEST_PIN
+# CI overrides:  SHIKSHA_BE_IMAGE, SHIKSHA_API_IMAGE, SHIKSHA_FE_IMAGE: local docker
+#                images to load into kind and deploy instead of the registry :staging
+#                ones. SKIP_MONGO_RESTORE=1: start an empty mongo, no dump needed.
 set -euo pipefail
 
 CLUSTER=shiksha-local
@@ -85,15 +90,25 @@ cmd_up() {
   kubectl config use-context "kind-$CLUSTER"
 }
 
-# strip kinds whose CRDs aren't in kind (ExternalSecret, Certificate) and
+# strip kinds whose CRDs aren't in kind (ExternalSecret, Certificate, ArgoCD Application) and
 # the fe Ingress (no controller here — port-forward instead)
 filter_manifests() {
   python3 - "$1" "$FILTERED" <<'PY'
-import sys, yaml
+import os, sys, yaml
 src, dst = sys.argv[1], sys.argv[2]
-skip = {"ExternalSecret", "Certificate", "Ingress"}
+skip = {"ExternalSecret", "Certificate", "Ingress", "Application", "ApplicationSet"}
+images = {"shiksha-be": os.environ.get("SHIKSHA_BE_IMAGE"), "shiksha-api": os.environ.get("SHIKSHA_API_IMAGE"), "shiksha-fe": os.environ.get("SHIKSHA_FE_IMAGE")}
 with open(src) as f:
     docs = [d for d in yaml.safe_load_all(f) if d and d.get("kind") not in skip]
+for d in docs:
+    if d["kind"] == "Deployment" and images.get(d["metadata"]["name"]):
+        c = d["spec"]["template"]["spec"]["containers"][0]
+        c["image"], c["imagePullPolicy"] = images[d["metadata"]["name"]], "IfNotPresent"
+for d in docs:
+    # the kind NATS has no auth, and the creds file comes from an ExternalSecret that kind lacks
+    if d["kind"] == "Deployment":
+        for c in d["spec"]["template"]["spec"]["containers"]:
+            c["env"] = [e for e in c.get("env", []) if e["name"] != "NATS_CREDS"]
 with open(dst, "w") as f:
     yaml.safe_dump_all(docs, f)
 print(f"kept {len(docs)} resources -> {dst}")
@@ -118,6 +133,9 @@ cmd_deploy() {
   checkout_repo_branch
   kubectl kustomize "$SHIKSHA_REPO_DIR/partners/shiksha" > "$HERE/.shiksha-kind-raw.yaml"
   filter_manifests "$HERE/.shiksha-kind-raw.yaml"
+  for image in "${SHIKSHA_BE_IMAGE:-}" "${SHIKSHA_API_IMAGE:-}" "${SHIKSHA_FE_IMAGE:-}"; do
+    [ -z "$image" ] || kind load docker-image "$image" --name "$CLUSTER"
+  done
   kubectl apply -f "$FILTERED"
   echo "waiting for rollouts (be/api may crashloop until 'mongo'+'rewire-mongo' have run)..."
   kubectl -n "$NS" rollout status deploy/shiksha-fe --timeout=120s || true
@@ -160,9 +178,11 @@ cmd_secrets() {
 # LimitRange in the namespace defaults containers to 512Mi — too little for
 # mongod+mongorestore together, so this pod gets an explicit 2Gi override.
 cmd_mongo() {
-  need unzip
   assert_kind_context
-  [ -f "$MONGO_DUMP_ZIP" ] || { echo "dump zip not found: $MONGO_DUMP_ZIP" >&2; exit 1; }
+  if [ "${SKIP_MONGO_RESTORE:-}" != 1 ]; then
+    need unzip
+    [ -f "$MONGO_DUMP_ZIP" ] || { echo "dump zip not found: $MONGO_DUMP_ZIP" >&2; exit 1; }
+  fi
   kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
   cat <<EOF | kubectl apply -f -
 apiVersion: apps/v1
@@ -181,6 +201,7 @@ spec:
       containers:
         - name: mongo
           image: mongo:6
+          args: ["--replSet", "rs0", "--bind_ip_all"]
           ports: [{containerPort: 27017}]
           resources:
             requests: {cpu: 100m, memory: 256Mi}
@@ -196,6 +217,11 @@ spec:
   ports: [{port: 27017, targetPort: 27017}]
 EOF
   kubectl -n "$NS" rollout status deploy/shiksha-mongo --timeout=120s
+  # The pod is Running before mongod listens, so wait for it.
+  until kubectl -n "$NS" exec deploy/shiksha-mongo -- mongosh --quiet --eval 'db.hello().ok' >/dev/null 2>&1; do sleep 2; done
+  # Single-node replica set: the app uses multi-document transactions, which standalone mongod rejects.
+  kubectl -n "$NS" exec deploy/shiksha-mongo -- mongosh --quiet --eval     "rs.initiate({_id: 'rs0', members: [{_id: 0, host: 'shiksha-mongo.$NS.svc.cluster.local:27017'}]}); while (!db.hello().isWritablePrimary) sleep(500)"
+  [ "${SKIP_MONGO_RESTORE:-}" != 1 ] || return 0
 
   rm -rf "$HERE/.mongo-dump" && mkdir -p "$HERE/.mongo-dump"
   # unzip exits 1 for harmless warnings (e.g. backslash path separators) even
@@ -209,9 +235,46 @@ EOF
   kubectl -n "$NS" exec "$pod" -- mongorestore --db "$MONGO_DB" --dir /tmp/dump --drop --numInsertionWorkersPerCollection=1
 }
 
+# Azure blob emulator, so upload paths work with no live storage account. Point
+# AZURE_STORAGE_CONNECTION_STRING at BlobEndpoint=http://azurite.$NS.svc.cluster.local:10000/devstoreaccount1
+cmd_azurite() {
+  assert_kind_context
+  cat <<EOF | kubectl apply -f -
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: azurite
+  namespace: $NS
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: azurite}
+  template:
+    metadata:
+      labels: {app: azurite}
+    spec:
+      containers:
+        - name: azurite
+          image: mcr.microsoft.com/azure-storage/azurite:3.33.0
+          args: ["azurite-blob", "--blobHost", "0.0.0.0", "--skipApiVersionCheck", "--disableProductStyleUrl"]
+          ports: [{containerPort: 10000}]
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: azurite, namespace: $NS}
+spec:
+  selector: {app: azurite}
+  ports: [{port: 10000, targetPort: 10000}]
+EOF
+  kubectl -n "$NS" rollout status deploy/azurite --timeout=120s
+}
+
 cmd_rewire_mongo() {
   assert_kind_context
-  local url="mongodb://shiksha-mongo.$NS.svc.cluster.local:27017/$MONGO_DB"
+  local url="mongodb://shiksha-mongo.$NS.svc.cluster.local:27017/$MONGO_DB?replicaSet=rs0"
   kubectl -n "$NS" get secret shiksha-be-secret -o json | python3 -c "
 import json, sys, base64
 d = json.load(sys.stdin)
@@ -270,6 +333,42 @@ cmd_status() {
 # script's isolated kubeconfig and refuse if that kubeconfig's context
 # somehow isn't the kind sandbox.
 #   ./run.sh kubectl -n shiksha get pods
+# JetStream NATS for the presentation queue (api publishes, worker consumes). No auth, so no creds file.
+cmd_nats() {
+  assert_kind_context
+  cat <<EOF | kubectl apply -f -
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nats
+  namespace: $NS
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: nats}
+  template:
+    metadata:
+      labels: {app: nats}
+    spec:
+      containers:
+        - name: nats
+          image: nats:2.12-alpine
+          args: ["-js"]
+          ports: [{containerPort: 4222}]
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: nats, namespace: $NS}
+spec:
+  selector: {app: nats}
+  ports: [{port: 4222, targetPort: 4222}]
+EOF
+  kubectl -n "$NS" rollout status deploy/nats --timeout=120s
+}
+
 cmd_kubectl() {
   assert_kind_context
   kubectl "$@"
@@ -284,6 +383,8 @@ case "${1:-}" in
   up) cmd_up ;;
   secrets) cmd_secrets ;;
   mongo) cmd_mongo ;;
+  azurite) cmd_azurite ;;
+  nats) cmd_nats ;;
   rewire-mongo) cmd_rewire_mongo ;;
   deploy) cmd_deploy ;;
   forward) cmd_forward ;;
@@ -292,6 +393,6 @@ case "${1:-}" in
   status) cmd_status ;;
   kubectl) shift; cmd_kubectl "$@" ;;
   down) cmd_down ;;
-  all) cmd_up; cmd_secrets; cmd_mongo; cmd_deploy; cmd_rewire_mongo; cmd_status ;;
-  *) echo "usage: $0 {up|secrets|mongo|rewire-mongo|deploy|forward|test|login-test|status|kubectl|down|all}"; exit 1 ;;
+  all) cmd_up; cmd_secrets; cmd_mongo; cmd_azurite; cmd_nats; cmd_deploy; cmd_rewire_mongo; cmd_status ;;
+  *) echo "usage: $0 {up|secrets|mongo|azurite|nats|rewire-mongo|deploy|forward|test|login-test|status|kubectl|down|all}"; exit 1 ;;
 esac
